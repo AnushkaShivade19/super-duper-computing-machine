@@ -17,6 +17,7 @@ import rclpy
 from rclpy.node import Node
 import time
 import math
+import re
 from sensor_msgs.msg import Joy, LaserScan
 from std_msgs.msg import String
 from synapse_msgs.msg import EdgeVectors, ServerCommunication
@@ -108,8 +109,10 @@ class LineFollower(Node):
         self.obstacle_in_front = False
         self.patient_id = None
         self.hospital_id = None
-        self.current_destination = None
+        self.current_destination = 'PATIENT_1'
         self.mission_completed = False
+        self.waiting_for_server = False
+        self.message_uid = 100
 
         # Timer to publish drive commands at 10Hz
         self.control_timer = self.create_timer(0.1, self.publish_drive_commands)
@@ -141,11 +144,28 @@ class LineFollower(Node):
         - E.g., if only one line is seen, steer away from it to keep distance; if two lines are seen,
           calculate the midpoint relative to the image width and steer to center the buggy.
         """
-        # HINTS:
-        # width = message.image_width
-        # half_width = width / 2.0
-        # For now, we do not modify self.target_turn so the buggy continues straight.
-        pass
+        width = message.image_width
+        half_width = width / 2.0
+        
+        # Simple P controller for steering
+        kp = 0.005
+        
+        if not self.obstacle_in_front and not self.mission_completed and not self.waiting_for_server:
+            if message.vector_count == 2:
+                # Midpoint between left and right vectors
+                midpoint = (message.vector_1[0].x + message.vector_2[0].x) / 2.0
+                error = half_width - midpoint
+                self.target_turn = float(error * kp)
+            elif message.vector_count == 1:
+                # If only one line is seen, steer away from it to keep distance
+                if message.vector_1[0].x < half_width:
+                    # It's a left line, steer slightly right
+                    self.target_turn = -0.3
+                else:
+                    # It's a right line, steer slightly left
+                    self.target_turn = 0.3
+            else:
+                self.target_turn = 0.0
 
     def lidar_callback(self, message):
         """
@@ -158,11 +178,23 @@ class LineFollower(Node):
         - Write obstacle avoidance maneuvers (e.g. stop, steer left/right around the block, and merge back).
         - Use LIDAR side-ranges to verify distance to building/QR signs before patient pickup/hospital drop actions.
         """
-        # HINTS:
-        # num_readings = len(message.ranges)
-        # front_sector = message.ranges[int(num_readings * 7/18): int(num_readings * 11/18)]
-        # min_front_dist = min(front_sector)
-        pass
+        num_readings = len(message.ranges)
+        # Using the hint's front sector mapping
+        if num_readings > 0:
+            front_sector = message.ranges[int(num_readings * 7/18): int(num_readings * 11/18)]
+            if len(front_sector) > 0:
+                min_front_dist = min(front_sector)
+                
+                if min_front_dist < 0.8:
+                    self.obstacle_in_front = True
+                    if not self.waiting_for_server and not self.mission_completed:
+                        # Override lane following to steer around
+                        self.target_turn = 0.6  # Steer left to dodge
+                        self.target_speed = 0.1 # Slow down
+                else:
+                    self.obstacle_in_front = False
+                    if not self.waiting_for_server and not self.mission_completed:
+                        self.target_speed = 0.15 # Normal speed
 
     def server_communication_callback(self, message):
         """
@@ -176,16 +208,47 @@ class LineFollower(Node):
         - Call `self.send_server_update` to report your status when you reach a checkpoint.
         """
         if message.dest == 1:
-            self.get_logger().info(f"Received Server Message: {message.msg}")
-            # Parse payload and update state machine destination/objectives here
-            pass
+            self.get_logger().info(f"Received Server Message: {message.msg} with ACK: {message.ack}")
+            if message.ack == 1:
+                # Server acknowledged our message
+                pass
+            
+            if message.msg != "":
+                if message.msg == "OK":
+                    self.get_logger().info("Mission Complete! Final OK received. Halting permanently.")
+                    self.mission_completed = True
+                    self.rover_move_manual_mode(0.0, 0.0)
+                elif message.msg == "INVALID":
+                    self.get_logger().warn("Received INVALID message! Possibly outside zone. Resuming search...")
+                    self.waiting_for_server = False
+                    self.rover_move_manual_mode(0.15, 0.0)
+                else:
+                    # Server sent a new assignment (e.g. PATIENT_2, HOSPITAL_1, PARKING)
+                    self.current_destination = message.msg
+                    # Send ACK back
+                    self.send_server_ack(message.uid)
+                    self.get_logger().info(f"New destination assigned: {self.current_destination}")
+                    
+                    # Resume driving towards new destination
+                    self.waiting_for_server = False
+                    self.target_speed = 0.15
+
+    def send_server_ack(self, uid):
+        server_msg = ServerCommunication()
+        server_msg.src = 1
+        server_msg.dest = 2
+        server_msg.uid = uid
+        server_msg.ack = 1
+        server_msg.msg = ""
+        self.publisher_server.publish(server_msg)
 
     def send_server_update(self, text_msg):
         """Sends status messages to the server. (Do not forget to send ACK messages to server)"""
         server_msg = ServerCommunication()
         server_msg.src = 1       # Source component: Buggy-1
         server_msg.dest = 2      # Destination component: Server-2
-        server_msg.uid = 100     # Replace with a rolling message ID/counter
+        server_msg.uid = self.message_uid
+        self.message_uid = (self.message_uid + 1) % 256
         server_msg.ack = 0
         server_msg.msg = text_msg
         self.publisher_server.publish(server_msg)
@@ -199,8 +262,29 @@ class LineFollower(Node):
         - If it matches your target destination, stop the vehicle close to the building (verify range using LIDAR),
           perform the action (pick patient / drop patient), and communicate the arrival to the server.
         """
-        self.get_logger().info(f"Heard QR code: {message.data}")
-        pass
+        self.get_logger().info(f"Heard raw QR code: {message.data}")
+        
+        qr_data = message.data
+        match = re.search(r'\{LOC:\s*(.*?)\}', qr_data)
+        if match:
+            qr_data = match.group(1).strip()
+            
+        self.get_logger().info(f"Parsed QR code: {qr_data}")
+
+        # When we detect a QR code, if we are searching for this destination or patient:
+        if self.current_destination is None or qr_data == self.current_destination:
+            if not self.waiting_for_server:
+                self.get_logger().info(f"Arrived at {qr_data}. Stopping and notifying server.")
+                
+                # Stop the vehicle to communicate
+                self.waiting_for_server = True
+                self.rover_move_manual_mode(0.0, 0.0)
+                
+                # The mission plan requires sending "PARKED" when reaching "PARKING"
+                msg_to_send = "PARKED" if self.current_destination == "PARKING" else qr_data
+                
+                # Send message to server
+                self.send_server_update(msg_to_send)
 
     def sign_board_callback(self, message):
         """
@@ -210,7 +294,22 @@ class LineFollower(Node):
         - Use the detected signs to choose the quickest route at intersections.
         """
         self.get_logger().info(f"Heard Sign Board: {message.data}")
-        pass
+        
+        sign_data = message.data.lower()
+        
+        # Only adjust steering if the sign is relevant to our current destination (or if no specific destination)
+        is_relevant = True
+        if self.current_destination and self.current_destination.lower() not in sign_data:
+            # If the sign contains some other location's name, it's not relevant to us.
+            # We assume signs contain names like 'patient_1', 'hospital_2'.
+            if any(loc in sign_data for loc in ['patient', 'hospital', 'parking']):
+                is_relevant = False
+
+        if is_relevant:
+            if "left" in sign_data or "<-" in sign_data:
+                self.target_turn = 0.5
+            elif "right" in sign_data or "->" in sign_data:
+                self.target_turn = -0.5
 
 def main(args=None):
     rclpy.init(args=args)

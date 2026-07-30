@@ -20,13 +20,7 @@ import cv2
 import numpy as np
 import os
 
-# HINT: TensorFlow/Keras can be heavy and might not be installed by default.
-# We wrap the import in a try-except block so the node runs even if TensorFlow is missing.
-# Install it using: pip install tensorflow
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+import torch
 
 class ObjectRecognizer(Node):
     """
@@ -49,21 +43,19 @@ class ObjectRecognizer(Node):
             '/sign_board_detection',
             10)
 
-        # Attempt to load the pre-trained Keras model (model.h5) located in the same directory.
+        # Attempt to load the pre-trained YOLO model (best.pt) located in the same directory.
         self.model = None
-        if tf is not None:
-            try:
-                dir_path = os.path.dirname(os.path.abspath(__file__))
-                model_path = os.path.join(dir_path, 'model.h5')
-                if os.path.exists(model_path):
-                    self.model = tf.keras.models.load_model(model_path)
-                    self.get_logger().info(f"Loaded Keras model from {model_path}")
-                else:
-                    self.get_logger().warn(f"Model file not found at {model_path}")
-            except Exception as e:
-                self.get_logger().error(f"Failed to load Keras model: {e}")
-        else:
-            self.get_logger().warn("TensorFlow is not installed. Running in CV/Placeholder mode.")
+        try:
+            dir_path = os.path.dirname(os.path.abspath(__file__))
+            model_path = os.path.join(dir_path, 'best.pt')
+            if os.path.exists(model_path):
+                # Load custom YOLOv5 model
+                self.model = torch.hub.load('ultralytics/yolov5', 'custom', path=model_path)
+                self.get_logger().info(f"Loaded YOLO model from {model_path}")
+            else:
+                self.get_logger().warn(f"Model file not found at {model_path}. Please place 'best.pt' in the node directory.")
+        except Exception as e:
+            self.get_logger().error(f"Failed to load YOLO model: {e}")
 
         self.get_logger().info("Object Recognizer Node started. Waiting for images...")
 
@@ -93,20 +85,18 @@ class ObjectRecognizer(Node):
           2. Shape Detection: Find contours and approximate polygons.
           3. Template Matching: Match regions of interest against template images of sign boards.
         """
-        # Example Keras model prediction template:
         if self.model is not None:
             try:
-                # Resize image to match model input dimensions (e.g., 150x150)
-                resized_image = cv2.resize(image, (150, 150))
-                # Add batch dimension
-                image_array = np.expand_dims(resized_image, axis=0) / 255.0  # Normalized
+                # YOLOv5 expects RGB images
+                img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                results = self.model(img_rgb)
                 
-                predictions = self.model.predict(image_array, verbose=0)
-                # Parse predictions based on your model's classification classes
-                # Example:
-                # class_idx = np.argmax(predictions[0])
-                # if class_idx == 0:
-                #     return "STOP_SIGN"
+                # Parse predictions
+                df = results.pandas().xyxy[0]
+                if not df.empty:
+                    # Get the most confident prediction
+                    best_pred = df.loc[df['confidence'].idxmax()]
+                    return best_pred['name']
             except Exception as e:
                 self.get_logger().debug(f"Inference failed: {e}")
 

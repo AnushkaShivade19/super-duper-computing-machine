@@ -1,0 +1,61 @@
+NXP CUP INDIA 2026: Autonomous Medical Response - Step-by-Step Mission Plan
+
+This document outlines the step-by-step logical flow your buggy will execute during the hackathon run, and explains exactly what you have to do and how the code achieves it.
+
+---
+
+### 1. Start Buggy
+*   **What to do**: Launch the ROS 2 simulation and start all the buggy control nodes (`vectors`, `detect`, `qr_detect`, and `runner`).
+*   **How it works**: Once the `runner` node (`b3rb_ros_line_follower.py`) starts, the buggy immediately sets a safe forward speed (`target_speed = 0.15`).
+
+### 2. Navigate City & 3. Follow Lane Discipline
+*   **What to do**: The buggy must drive autonomously, staying within the white road and black borders.
+*   **How it works**: The camera reads the road. The `b3rb_ros_edge_vectors.py` node converts the image to HSV to isolate the black lane lines (ignoring lighting issues) and publishes their coordinates. The `runner` node calculates the midpoint of the lane and uses a Proportional controller to automatically steer the buggy (`target_turn`) to keep it centered. It also uses LIDAR to detect obstacles and steer around them.
+
+### 4. Find Patient 1
+*   **What to do**: Identify the patient building as you navigate. 
+*   **How it works**: `b3rb_ros_object_recog.py` runs a PyTorch YOLOv5 model (`best.pt`) on camera frames to recognize signboards pointing to the patient building. The `runner` node biases steering at intersections based on these detected signs.
+
+### 5. Scan QR
+*   **What to do**: Detect the QR code on the patient building to verify identity.
+*   **How it works**: `b3rb_ros_qr_detector.py` continuously scans for QR codes using `pyzbar`. When it sees one (e.g., "PATIENT_1"), it publishes this decoded string. 
+
+### 6. Contact Municipality Server inside Patient 1 Zone
+*   **What to do**: Stop the buggy when the QR code is detected and send the ID to the server.
+*   **How it works**: The `runner` node receives the QR payload. It automatically stops the buggy (`target_speed = 0.0`) to ensure it stays in the Patient Zone. It then constructs and sends a `ServerCommunication` message (with `src=1`, `dest=2`, `msg="PATIENT_1"`) to the server.
+
+### 7. Receive its Hospital Assignment
+*   **What to do**: Wait for the server to tell you which hospital to go to.
+*   **How it works**: The `runner` node waits for a `ServerCommunication` message from the server. Once it receives the message (e.g., `msg="HOSPITAL_2"`), it sends an `ack=1` back to the server to confirm receipt and sets its new target destination to "HOSPITAL_2". It then resumes driving.
+
+### 8. Reach Correct 1st Hospital
+*   **What to do**: Follow signs to the assigned hospital.
+*   **How it works**: Using the YOLO sign detector, the buggy follows arrows pointing towards "HOSPITAL_2" and uses the edge vectors to follow the lanes until the hospital building is reached.
+
+### 9. Acknowledge Server inside Hospital Zone
+*   **What to do**: Scan the hospital QR code and notify the server.
+*   **How it works**: The QR detector sees "HOSPITAL_2". The `runner` stops the buggy in the Hospital Zone and sends a `ServerCommunication` message with `msg="HOSPITAL_2"`. 
+
+### 10. Get 2nd Patient
+*   **What to do**: The server verifies the hospital drop-off and assigns the next patient.
+*   **How it works**: The server sends the next patient assignment. The buggy replies with an `ack=1` and sets the new target destination.
+
+### 11. Repeat for All Patients & 12. Drop Last Patient
+*   **What to do**: Automatically repeat the search, QR scan, server contact, and delivery steps for the remaining patients.
+*   **How it works**: The state machine in the `runner` node loops this process. It compares every scanned QR code to its current target destination until the 3rd patient is delivered.
+
+### 13. Mission Complete & 14. Bonus Mission
+*   **What to do**: After the last patient is dropped off, transition to the parking objective.
+*   **How it works**: Once the 3rd patient drop-off is acknowledged by the server, the `runner` node updates its internal destination to "PARKING".
+
+### 15. Exit Lane from Front of Last Hospital
+*   **What to do**: Drive out of the city lane towards the parking zone.
+*   **How it works**: The buggy continues to follow edge vectors and YOLO signs pointing to the exit/parking area.
+
+### 16. Park Vehicle
+*   **What to do**: Position the buggy inside the designated parking area.
+*   **How it works**: Once the buggy reaches the parking zone (detected via QR or specific sign), the `runner` node stops the vehicle and sends a final `ServerCommunication` message with `msg="PARKED"`.
+
+### 17. Stop
+*   **What to do**: Await final confirmation and cease all movement.
+*   **How it works**: The server replies with an "OK" message. The buggy sets a permanent `target_speed = 0.0`, completing the hackathon successfully.
